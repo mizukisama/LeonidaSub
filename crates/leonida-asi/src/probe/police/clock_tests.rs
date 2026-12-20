@@ -126,7 +126,11 @@ impl Rig {
         Self {
             engine: LiveProbeEngine::new(anchors, PathBuf::new()),
             db,
-            cfg: LeonidaConfig::default(),
+            cfg: {
+                let mut cfg = LeonidaConfig::default();
+                cfg.police.caption_hold_sec = 0.0;
+                cfg
+            },
             scanner,
             players,
             sounds,

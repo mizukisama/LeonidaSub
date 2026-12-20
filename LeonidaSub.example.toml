@@ -72,6 +72,8 @@ display = "target_only"
 show_caption = true
 # Include zero-star scanner calls even when the player cannot hear them.
 show_ambient_captions = false
+# Keep the last dispatch caption after its audio ends (seconds, 0 disables).
+caption_hold_sec = 3.5
 caption_bottom_margin_px = 12.0  # Rendered range 7–32
 # The panel appears only for extra dispatch information. The game shows wanted stars.
 show_status_card = true

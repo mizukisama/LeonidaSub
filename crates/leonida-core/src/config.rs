@@ -190,6 +190,8 @@ pub struct PoliceLayoutConfig {
     pub display: ChannelDisplayMode,
     pub show_caption: bool,
     pub show_ambient_captions: bool,
+    /// Keep the last dispatch line on screen after its audio ends, in seconds.
+    pub caption_hold_sec: f32,
     pub caption_bottom_margin_px: f32,
     pub show_status_card: bool,
     pub show_major_event_banner: bool,
@@ -207,6 +209,7 @@ impl Default for PoliceLayoutConfig {
             display: ChannelDisplayMode::TargetOnly,
             show_caption: true,
             show_ambient_captions: false,
+            caption_hold_sec: 3.5,
             caption_bottom_margin_px: 12.0,
             show_status_card: true,
             show_major_event_banner: true,
@@ -377,6 +380,7 @@ impl LeonidaConfig {
                 "police.caption_bottom_margin_px",
                 self.police.caption_bottom_margin_px,
             ),
+            ("police.caption_hold_sec", self.police.caption_hold_sec),
             ("police.fact_expire_sec", self.police.fact_expire_sec),
             (
                 "police.status_idle_timeout_sec",

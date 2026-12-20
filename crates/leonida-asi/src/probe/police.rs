@@ -64,6 +64,13 @@ pub(super) struct Playback {
     active: FxHashMap<ClipId, Playing>,
     selected: Option<ClipId>,
     last_status: Option<Status>,
+    hold: Option<HeldCaption>,
+}
+
+struct HeldCaption {
+    source: String,
+    translated: String,
+    remaining: f32,
 }
 
 impl Playback {
@@ -119,7 +126,13 @@ enum Lookup {
 }
 
 impl Playing {
-    fn publish(&mut self, fsm: &mut PoliceDispatchFsm, wanted: u8) {
+    fn publish(
+        &mut self,
+        fsm: &mut PoliceDispatchFsm,
+        wanted: u8,
+        hold: &mut Option<HeldCaption>,
+        hold_sec: f32,
+    ) {
         let Lookup::Loaded {
             annotation, cues, ..
         } = &mut self.lookup
@@ -140,6 +153,17 @@ impl Playing {
         });
         if let Some((cue, remaining)) = cue {
             fsm.set_caption(&cue.source, &cue.translated, remaining);
+            if hold_sec > 0.0 {
+                *hold = Some(HeldCaption {
+                    source: cue.source.clone(),
+                    translated: cue.translated.clone(),
+                    remaining: hold_sec,
+                });
+            } else {
+                *hold = None;
+            }
+        } else if let Some(held) = hold.as_ref() {
+            fsm.set_caption(&held.source, &held.translated, held.remaining.max(0.01));
         } else {
             fsm.clear_caption();
         }
@@ -344,7 +368,7 @@ impl LiveProbeEngine {
         read_ptr(phrase + 0x260)
     }
 
-    fn dispatch_clips(&self, wanted: u8) -> (usize, Vec<Clip>) {
+    fn dispatch_clips(&self) -> (usize, Vec<Clip>) {
         let mut clips = Vec::new();
         let mut reports = 0;
         if let Some(scanner) = self
@@ -372,13 +396,7 @@ impl LiveProbeEngine {
                 }
             }
         }
-        if (wanted > 0 || reports > 0)
-            && !clips.iter().any(|clip| {
-                clip.clock.audible() && matches!(clip.source, Source::Phrase | Source::Scanner)
-            })
-        {
-            self.collect_pool_speech(&mut clips);
-        }
+        self.collect_pool_speech(&mut clips);
         (reports, clips)
     }
 
@@ -421,14 +439,7 @@ impl LiveProbeEngine {
                 continue;
             }
             let active = data + i * stride as usize;
-            if let Some(scanner) = self.anchors.g_police_scanner {
-                let owner = read_ptr(active + 0x1A8)?;
-                if matches!(owner.checked_sub(scanner), Some(0x248 | 0x55C0)) {
-                    self.add_clip(clips, active, Source::SpeechPool);
-                }
-            } else {
-                self.add_clip(clips, active, Source::SpeechPool);
-            }
+            self.add_clip(clips, active, Source::SpeechPool);
             remaining -= 1;
             if remaining == 0 {
                 break;
@@ -452,20 +463,48 @@ impl LiveProbeEngine {
         self.police_fsm.set_config(cfg.police.clone());
         self.police_fsm.set_wanted_level(wanted);
         self.police_fsm.tick(dt_sec);
+        let mut hold_expired = false;
+        if let Some(held) = &mut self.police_playback.hold {
+            held.remaining = (held.remaining - dt_sec).max(0.0);
+            if held.remaining <= 0.0 {
+                hold_expired = true;
+            }
+        }
+        if hold_expired {
+            self.police_playback.hold = None;
+            self.police_fsm.clear_caption();
+        }
         let index = db.map(|db| &db.police).filter(|index| index.loaded);
         let polling = cfg.police.display != ChannelDisplayMode::Off || force_dump;
         let (reports, clips) = if polling {
-            self.dispatch_clips(wanted)
+            self.dispatch_clips()
         } else {
             (0, Vec::new())
         };
+        // The scanner report queue only covers a subset of dispatch audio. The active
+        // speech pool also carries officer radio, field speech and other dispatch
+        // channels; keep only clips that resolve in the police catalog.
+        let clips: Vec<Clip> = clips
+            .into_iter()
+            .filter(|clip| {
+                matches!(
+                    clip.source,
+                    Source::Phrase | Source::Scanner | Source::Auxiliary
+                ) || index
+                    .is_some_and(|idx| idx.resolve_dispatch(clip.wave, clip.duration_ms).is_some())
+            })
+            .collect();
         self.police_playback.rebind(&clips);
+        let clearing = previous > 0 && wanted == 0;
+        if clearing {
+            self.police_playback.hold = None;
+        }
         let Playback {
             active,
             selected,
             last_status,
+            hold,
         } = &mut self.police_playback;
-        let clearing = previous > 0 && wanted == 0;
         // The caption can expire while the original sound still owns a live slot.
         active.retain(|id, playing| {
             playing.remaining_sec = (playing.remaining_sec - dt_sec).max(0.0);
@@ -514,8 +553,14 @@ impl LiveProbeEngine {
                 continue;
             }
             // Scanner time can advance without reaching the player's audio mix.
+            // Officer field speech is still shown at zero stars; only dispatch calls
+            // stay behind the ambient opt-in.
+            let is_dispatch = index
+                .and_then(|idx| idx.resolve_dispatch(clip.wave, clip.duration_ms))
+                .is_some_and(|track| track.is_dispatch());
             if wanted == 0
                 && !cfg.police.show_ambient_captions
+                && is_dispatch
                 && !playing.finishing_pursuit
                 && clip.clock.audible()
             {
@@ -532,8 +577,10 @@ impl LiveProbeEngine {
                 continue;
             }
 
-            let trace = matches!(clip.source, Source::Phrase | Source::Scanner)
-                || cfg.general.probe_mode
+            let trace = matches!(
+                clip.source,
+                Source::Phrase | Source::Scanner | Source::Auxiliary | Source::SpeechPool
+            ) || cfg.general.probe_mode
                 || force_dump;
             let wave = clip.wave;
             let last = playing.elapsed_sec;
@@ -579,16 +626,11 @@ impl LiveProbeEngine {
                 {
                     continue;
                 }
-                let Some(mut track) =
-                    index
-                        .resolve_dispatch(wave, clip.duration_ms)
-                        .filter(|track| {
-                            matches!(clip.source, Source::Phrase | Source::Scanner)
-                                || track.is_dispatch()
-                        })
-                else {
-                    let scanner_owned = clip.source != Source::SpeechPool
-                        || self.anchors.g_police_scanner.is_some();
+                let Some(mut track) = index.resolve_dispatch(wave, clip.duration_ms) else {
+                    let scanner_owned = matches!(
+                        clip.source,
+                        Source::Phrase | Source::Scanner | Source::Auxiliary
+                    );
                     if force_dump
                         || cfg.general.probe_mode
                         || (scanner_owned && matches!(playing.lookup, Lookup::Pending))
@@ -652,12 +694,25 @@ impl LiveProbeEngine {
         if let Some((_, id)) = best {
             *selected = Some(id);
             if let Some(playing) = active.get_mut(&id) {
-                playing.publish(&mut self.police_fsm, wanted);
+                playing.publish(
+                    &mut self.police_fsm,
+                    wanted,
+                    hold,
+                    cfg.police.caption_hold_sec,
+                );
             }
         } else if selected.is_some_and(|id| active.get(&id).is_none_or(|p| p.remaining_sec == 0.0))
         {
             *selected = None;
-            self.police_fsm.clear_caption();
+            if let Some(held) = hold.as_ref() {
+                self.police_fsm.set_caption(
+                    &held.source,
+                    &held.translated,
+                    held.remaining.max(0.01),
+                );
+            } else {
+                self.police_fsm.clear_caption();
+            }
         }
 
         snapshot.police = self.police_fsm.snapshot();

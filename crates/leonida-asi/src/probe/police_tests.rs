@@ -33,7 +33,7 @@ fn database() -> SubtitleDatabase {
             end_sec: 2.94,
             source: "Dispatch".into(),
             translated: "调度".into(),
-            speaker: None,
+            speaker: Some("Central/heli dispatch".into()),
         }],
         ui_annotation: Some(r#"{"location":"港口"}"#.into()),
     });
@@ -81,7 +81,11 @@ impl Scanner {
             player,
             entries,
             snapshot: HudSnapshot::default(),
-            cfg: LeonidaConfig::default(),
+            cfg: {
+                let mut cfg = LeonidaConfig::default();
+                cfg.police.caption_hold_sec = 0.0;
+                cfg
+            },
         }
     }
 
@@ -337,7 +341,7 @@ fn only_a_live_scanner_owned_speech_slot_is_used_as_fallback() {
     assert!(!s.tick(3, Some(&db), 0.08).caption_visible);
     flags[1] = 0x39_ffff;
     put(&mut items, 0x2c0 + 0x1a8, 0usize.to_le_bytes());
-    assert!(!s.tick(3, Some(&db), 0.08).caption_visible);
+    assert!(s.tick(3, Some(&db), 0.08).caption_visible);
     put(&mut items, 0x2c0 + 0x1a8, owner.to_le_bytes());
     let live = s.tick(3, Some(&db), 0.08);
     assert_eq!(live.visual_state, PoliceVisualState::VisualLost);
